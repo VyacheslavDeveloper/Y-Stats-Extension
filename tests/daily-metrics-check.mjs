@@ -223,3 +223,27 @@ test('income per thousand players renders the unrounded ratio and leaves a zero 
         else globalThis.document = originalDocument
     }
 })
+
+test('console charts preserve advertising without a purchase amount and exclude comparison series', () => {
+    const metric = (label, y) => ({ label, role: 'metric', points: [{ x: '2026-09-30', y }] })
+    const income = normalizeAnalyticsData({ id: CHART.SLUG, series: [
+        metric('Покупки', null), metric('Реклама', 12.5), { ...metric('arcade', 999), role: 'leader' },
+    ] }, CHART.SLUG)
+    const counts = normalizeAnalyticsData({ id: CHART.PLAYERS_SLUG, series: [
+        metric('Все игроки', 5), metric('Новые игроки', 2),
+    ] }, CHART.PLAYERS_SLUG)
+    for (const period of ['day', 'week']) {
+        const [row] = prepareGamesTableData([income], games, day, day, period, [counts])
+        assert.equal(row.totalRevenue, 12.5)
+        assert.equal(row.inApp, null)
+        assert.equal(row.partial, true)
+        assert.equal(row.players, 5)
+        assert.equal(row.revenuePerPlayer, 2.5)
+    }
+    const [point] = prepareChartData([income], day, day).points
+    assert.deepEqual(point.missingGames, [])
+    assert.equal(point.incompleteSources, 1)
+    assert.equal(point.total, 12.5)
+    assert.equal(point.partial, true)
+    assert.throws(() => normalizeAnalyticsData({ id: CHART.SLUG, series: [metric('Бонус', 4)] }, CHART.SLUG))
+})

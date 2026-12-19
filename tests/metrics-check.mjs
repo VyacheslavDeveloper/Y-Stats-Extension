@@ -2,7 +2,7 @@
 import './daily-metrics-check.mjs'
 import assert from 'node:assert/strict'
 import { mock } from 'node:test'
-import { ApiService, normalizeAnalyticsData, normalizeRevenueTotals } from '../src/services/api.service.js'
+import { ApiService, GamesConsole, normalizeAnalyticsData, normalizeRevenueTotals } from '../src/services/api.service.js'
 import { App } from '../src/app.js'
 import { CHART } from '../src/config/constants.js'
 import { Logger } from '../src/services/logger.service.js'
@@ -178,4 +178,30 @@ try {
         if (value === undefined) delete globalThis[key]
         else globalThis[key] = value
     }
+}
+
+// A temporarily disabled chart must not erase revenue at a 90-day boundary.
+try {
+    let unavailable = true
+    globalThis.fetch = async url => {
+        const params = new URL(url).searchParams
+        const start = params.get('dateFrom')
+        const end = params.get('dateTo')
+        const disabled = unavailable
+        unavailable = false
+        const first = start === '2026-01-01'
+        assert.deepEqual([start, end], first ? ['2026-01-01', '2026-01-01'] : ['2026-01-02', '2026-04-01'])
+        return { ok: true, json: async () => ({
+            gameId: '101', activeTab: 'adv', dateRange: { start, end },
+            charts: [{ id: CHART.SLUG, availability: { enabled: !disabled }, series: disabled ? [] : [
+                { label: 'Реклама', role: 'metric', points: [{ x: start, y: first ? 2 : 5 }] },
+                { label: 'Покупки', role: 'metric', points: [{ x: start, y: null }] },
+            ] }],
+        }) }
+    }
+    const result = await new GamesConsole().fetchChart(101, CHART.SLUG, ['2026-01-01', '2026-04-01'])
+    assert.deepEqual(prepareChartData([result], Date.UTC(2026, 0, 1), Date.UTC(2026, 0, 2)).points.map(p => p.total), [2, 5])
+    assert.deepEqual(result.failures, [])
+} finally {
+    globalThis.fetch = originalFetch
 }

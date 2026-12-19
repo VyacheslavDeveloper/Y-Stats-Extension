@@ -510,7 +510,7 @@ export class StatsView {
         if (game.beforePublication && game.totalRevenue === null) row.setAttribute('title', 'В выбранном периоде игра ещё не опубликована')
 
         const partialAmount = game.partial && game.totalRevenue !== null
-        if (partialAmount) row.title = 'Сумма по доступным дням'
+        if (partialAmount) row.title = 'Сумма по доступным дням и источникам'
 
         const cells = [
             { className: 'game-name', label: 'Название', value: game.name || 'Неизвестная игра' },
@@ -567,7 +567,7 @@ export class StatsView {
         const { points } = chartData
         const labels = points.map(p => p.dateLabel)
         if (points.some(point => point.partial && point.total !== null)) {
-            container.appendChild(this._createDiv('stats-notice', 'Жёлтые точки и пунктир — дни без значения дохода у части игр, не обязательно сбой. Дни до известной даты публикации не считаются пропусками.'))
+            container.appendChild(this._createDiv('stats-notice', 'Жёлтые точки и пунктир — дни с неполными данными по играм или источникам дохода. Дни до известной даты публикации не считаются пропусками.'))
         }
 
         // Create chart after canvas is in DOM (requestAnimationFrame ensures canvas is rendered)
@@ -763,6 +763,7 @@ export class StatsView {
                         ...(missing.length > 3 ? [`И ещё ${missing.length - 3}`] : []),
                         'Причина отсутствия значения не указана.',
                     )
+                    if (point.incompleteSources) lines.push(`Игры с неполными данными по источникам: ${point.incompleteSources}`)
                     const unpublished = point.unpublishedGames || []
                     if (unpublished.length) lines.push(
                         'До публикации (не пропуски):',

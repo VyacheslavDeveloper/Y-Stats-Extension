@@ -1,5 +1,5 @@
 import { StatsView } from './views/stats-view.js'
-import { ApiService } from './services/api.service.js'
+import { ApiService, GamesConsole } from './services/api.service.js'
 import { DomService } from './services/dom.service.js'
 import { VersionService } from './services/version.service.js'
 import { StatsCache } from './services/stats-cache.service.js'
@@ -154,8 +154,16 @@ export class App {
     }
 
     async restoreCache(widget, context) {
-        const cached = await this.cache.read(context)
         const current = () => this.view.element === widget && this.view.isInDOM() && ApiService.getRelationContext() === context
+        let key = context
+        if (context.startsWith('games:')) {
+            try {
+                key = (await GamesConsole.connect()).cacheKey
+            } catch {
+                key = null
+            }
+        }
+        const cached = key ? await this.cache.read(key) : null
         if (!current()) return
         this.cacheLookup = null
         if (!cached) {
@@ -366,7 +374,7 @@ export class App {
         const partialRevenue = this.activeTab === 'chart'
             ? prepareChartData(this.rawData.allGamesData, range.start, range.end, this.rawData.gamesInfo).points.some(point => point.partial)
             : rows.some(row => row.partial)
-        if (partialRevenue) messages.push('У части игр нет значения дохода за выбранные дни. Это не обязательно сбой: показана сумма доступных значений.')
+        if (partialRevenue) messages.push('У части игр нет значения дохода за отдельные дни или по одному из источников. Это не обязательно сбой: показана сумма доступных значений.')
         const partialPlayers = this.activeTab !== 'chart' && rows.some(row => row.players === null && !row.beforePublication)
         if (partialPlayers) messages.push('Данные игроков доступны не за все выбранные дни или игры. Неизвестные значения показаны прочерком.')
         const lastTimestamp = this.rawData.lastTimestamp
@@ -509,7 +517,10 @@ export class App {
             this.view.setNotice('')
             this.view.showInitialLoading()
 
-            if (!this.csrfToken) {
+            const consoleApi = context?.startsWith('games:') ? await GamesConsole.connect() : null
+            if (!current()) return
+            const cacheKey = consoleApi ? consoleApi.cacheKey : context
+            if (!consoleApi && !this.csrfToken) {
                 const token = await ApiService.fetchAndParseCsrfToken()
                 if (!current()) return
                 if (token) {
@@ -521,11 +532,11 @@ export class App {
 
             const today = new Date()
 
-            const gamesInfo = await ApiService.fetchGamesList()
+            const gamesInfo = await (consoleApi || ApiService).fetchGamesList()
             if (!current()) return
 
             if (!gamesInfo || gamesInfo.length === 0) {
-                await this.cache?.clear(context)
+                await this.cache?.clear(cacheKey)
                 if (!current()) return
                 this.rawData = null
                 this.updatedAt = null
@@ -545,20 +556,23 @@ export class App {
                 .catch(error => Logger.warn('Publication dates unavailable:', error.message))
             const allPlayersData = []
             const errors = []
-            const dateRange = ApiService.getAnalyticsDateRange(today)
+            const dateRange = consoleApi ? await consoleApi.fetchDateRange(gamesInfo[0].id) : ApiService.getAnalyticsDateRange(today)
+            if (consoleApi?.truncated) errors.push('Показаны первые 100 опубликованных игр.')
 
             for (let i = 0; i < gamesInfo.length; i++) {
                 if (!current()) return
                 const gameId = gamesInfo[i].id
 
-                const results = await Promise.allSettled([
-                    ApiService.fetchAnalyticsData(this.csrfToken, gameId, CHART.SLUG, dateRange),
-                    ApiService.fetchAnalyticsData(this.csrfToken, gameId, CHART.PLAYERS_SLUG, dateRange),
-                ])
+                const results = await Promise.allSettled([CHART.SLUG, CHART.PLAYERS_SLUG].map(slug => consoleApi
+                    ? consoleApi.fetchChart(gameId, slug, dateRange)
+                    : ApiService.fetchAnalyticsData(this.csrfToken, gameId, slug, dateRange)))
                 if (!current()) return
                 for (const [index, result] of results.entries()) {
                     const target = index === 0 ? allGamesData : allPlayersData
                     target.push(result.status === 'fulfilled' ? result.value : null)
+                    if (result.status === 'fulfilled' && result.value.failures?.length) {
+                        errors.push(`${gamesInfo[i].name}: доход — ${result.value.failures.join(', ')}`)
+                    }
                     if (result.status === 'rejected') {
                         errors.push(`${gamesInfo[i].name}: ${index === 0 ? 'доход' : 'игроки'} — ${result.reason.message}`)
                         Logger.error(`Failed to load ${index === 0 ? 'revenue' : 'players'} for game ${gameId}:`, result.reason)
@@ -605,9 +619,10 @@ export class App {
             }
 
             // Period totals in the console retain precision that rounded daily chart values lose.
-            const periods = ['week', 'month', 'month_current', 'month_prev', 'all-time']
+            const periods = consoleApi ? ['month_current', 'month_prev'] : ['week', 'month', 'month_current', 'month_prev', 'all-time']
             const totals = await Promise.allSettled(periods.map(period => {
                 const range = this.getPeriodRange(snapshot, period)
+                if (consoleApi) return consoleApi.fetchMonth(new Date(range.start).toISOString().slice(0, 7), gamesInfo)
                 return ApiService.fetchRevenueTotals([range.start, range.end].map(value => new Date(value).toISOString().slice(0, 10)))
             }))
             if (!current()) return
@@ -618,7 +633,7 @@ export class App {
 
             const updatedAt = Date.now()
             if (!errors.length && !Object.keys(snapshot.periodErrors).length) {
-                await this.cache?.write(context, snapshot, updatedAt)
+                await this.cache?.write(cacheKey, snapshot, updatedAt)
                 if (!current()) return
             }
             this.displaySnapshot(snapshot, updatedAt)
