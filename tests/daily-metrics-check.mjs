@@ -247,3 +247,28 @@ test('console charts preserve advertising without a purchase amount and exclude 
     assert.equal(point.partial, true)
     assert.throws(() => normalizeAnalyticsData({ id: CHART.SLUG, series: [metric('Бонус', 4)] }, CHART.SLUG))
 })
+
+test('a partial point keeps both amounts and pre-publication gaps agree across views', () => {
+    const chart = { id: CHART.SLUG, series: [
+        { role: 'metric', label: 'Реклама', points: [{ x: '2026-09-30', y: 2, partial: true }] },
+        { role: 'metric', label: 'Покупки', points: [{ x: '2026-09-30', y: 3 }] },
+    ] }
+    const data = normalizeAnalyticsData(chart, CHART.SLUG)
+    const [point] = prepareChartData([data], day, day).points
+    assert.equal(point.total, 5)
+    assert.equal(point.partial, true)
+    assert.match(new StatsView()._getTooltipConfig([point]).callbacks.afterBody([{ dataIndex: 0 }]).join(' '), /неполными данными о доходе/)
+    chart.series[1].points[0].y = null
+    const early = normalizeAnalyticsData(chart, CHART.SLUG)
+    const info = [{ id: 1, publishedAt: day + dayMs }]
+    assert.equal(aggregateRevenueData([early], day, info).partial, false)
+    for (const period of ['day', 'week']) {
+        const [row] = prepareGamesTableData([early], info, day, day, period)
+        assert.equal(row.totalRevenue, 2)
+        assert.equal(row.partial, false)
+    }
+    for (const invalid of [null, { x: '2026-02-31', y: 1 }]) {
+        chart.series[0].points = [invalid]
+        assert.throws(() => normalizeAnalyticsData(chart, CHART.SLUG), /формат точек/)
+    }
+})

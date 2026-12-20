@@ -4,13 +4,23 @@ import { Logger } from './logger.service.js'
 const CSRF_TOKEN_PATTERN = /"secretkey"\s*:\s*"([^"]+)"/
 const FETCH_TIMEOUT = 30000
 
+function validDay(value) {
+    return typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value)
+        && Number.isFinite(Date.parse(value)) && new Date(value).toISOString().slice(0, 10) === value
+}
+
 export function normalizeAnalyticsData(data, slug) {
     if (data?.id === slug && Array.isArray(data.series)) {
-        const series = data.series.filter(item => item.role !== 'leader').map(item => {
-            if (item.role !== 'metric' || !Array.isArray(item.points)) throw new Error('Неизвестный формат ряда кабинета')
+        const series = data.series.filter(item => item?.role !== 'leader').map(item => {
+            if (item?.role !== 'metric' || !Array.isArray(item.points)) throw new Error('Неизвестный формат ряда кабинета')
             return {
                 name: item.label === 'Все игроки' ? CHART.PLAYERS_SERIES_ID : item.label,
-                data: item.points.map(({ x, y, partial }) => ({ x: Date.parse(x), y, partial })),
+                data: item.points.map(point => {
+                    if (typeof point?.x !== 'string' || !validDay(point.x.slice(0, 10))) {
+                        throw new Error(`Неизвестный формат точек метрики ${slug}`)
+                    }
+                    return { x: Date.parse(point.x), y: point.y, partial: point.partial }
+                }),
             }
         })
         data = { options: { series } }
@@ -89,7 +99,7 @@ function fetchWithTimeout(url, options = {}, timeout = FETCH_TIMEOUT) {
 
     return fetch(url, {
         ...options,
-        signal: controller.signal,
+        signal: options.signal ? AbortSignal.any([options.signal, controller.signal]) : controller.signal,
     }).finally(() => clearTimeout(timeoutId))
 }
 
@@ -284,42 +294,66 @@ export class ApiService {
     }
 }
 
+class TemporaryFailure extends Error {}
+export class AccountError extends Error {}
+
 export class GamesConsole {
+    requestDelay = API.REQUEST_DELAY
+
     static route() {
         const params = new URLSearchParams(window.location.search)
         return 'games:' + JSON.stringify([params.getAll('organization'), params.getAll('iam')])
     }
 
-    static async connect() {
+    static async connect(signal) {
         const client = new GamesConsole()
+        client.signal = signal
         const query = new URLSearchParams(window.location.search)
         const organization = query.get('organization')
         if (query.has('iam') || query.getAll('organization').length > 1 || (organization !== null && !/^[1-9]\d*$/.test(organization))) {
-            throw new Error('Выберите один аккаунт в консоли.')
+            throw new AccountError('Выберите один аккаунт в консоли.')
         }
         const session = await client.request('session')
-        if (session.state !== 'authenticated' || !session.epoch) throw new Error('Войдите в консоль.')
+        if (session.state !== 'authenticated' || !session.epoch) throw new AccountError('Войдите в консоль.')
         client.epoch = session.epoch
         const profile = await client.request('bootstrap', organization ? { organization } : {})
         const id = profile.catalogScope?.organization?.id
         if (profile.impersonation || profile.catalogScope?.kind !== 'organization' || !/^[1-9]\d*$/.test(id)
             || (organization && organization !== String(id)) || !profile.contextKey) {
-            throw new Error('Выберите организацию в консоли.')
+            throw new AccountError('Выберите организацию в консоли.')
         }
         client.scope = { organization: String(id), context: profile.contextKey }
-        client.cacheKey = session.identityKey ? 'games-v2:' + JSON.stringify([session.identityKey, id, profile.contextKey]) : null
+        client.cacheKey = session.identityKey ? 'games-v2:' + JSON.stringify([session.identityKey, String(id), profile.contextKey]) : null
         return client
     }
 
     async request(resource, params = {}) {
         const query = new URLSearchParams({ lang: CHART.LANG, ...this.scope, ...params })
-        const response = await fetchWithTimeout(`${API.BASE_URL}/console/api/${resource}?${query}`, {
-            credentials: 'include', cache: 'no-store', redirect: 'error',
-            headers: this.epoch ? { 'X-Console-Session': this.epoch } : {},
-        })
-        if (!response.ok) throw new Error(`HTTP error: ${response.status}`)
+        this.signal?.throwIfAborted()
+        let response
+        try {
+            response = await fetchWithTimeout(`${API.BASE_URL}/console/api/${resource}?${query}`, {
+                credentials: 'include', cache: 'no-store', redirect: 'error', signal: this.signal,
+                headers: this.epoch ? { 'X-Console-Session': this.epoch } : {},
+            })
+        } catch (error) {
+            this.signal?.throwIfAborted()
+            if (error.name === 'AbortError') throw new TemporaryFailure(ERROR_MESSAGES.TIMEOUT)
+            if (error instanceof TypeError) throw new TemporaryFailure('Ошибка сети')
+            throw error
+        }
+        if (!response.ok) {
+            const message = `HTTP error: ${response.status}`
+            if (response.status === 403) {
+                const denial = await response.json?.().catch(() => null)
+                if (denial?.scope === 'module' && denial.code === 'ACCESS_DENIED') throw new Error(message)
+            }
+            if ([401, 403, 409].includes(response.status)) throw new AccountError(message)
+            if (response.status >= 500 || [408, 429].includes(response.status)) throw new TemporaryFailure(message)
+            throw new Error(message)
+        }
         const result = await response.json()
-        if (this.scope && result.contextKey !== this.scope.context) throw new Error('Аккаунт изменился. Обновите страницу.')
+        if (this.scope && result.contextKey !== this.scope.context) throw new AccountError('Аккаунт изменился. Обновите страницу.')
         return result
     }
 
@@ -361,11 +395,12 @@ export class GamesConsole {
             for (const row of income.rows) {
                 const id = Number(row.id)
                 if (!ids.has(id)) continue
-                if (totals[id] || !Number.isFinite(row.estimatedIncome)
-                    || ![row.advertising, row.iap].every(value => value === null || Number.isFinite(value))) {
+                if (totals[id] || ![row.estimatedIncome, row.advertising, row.iap].every(value => value === null || Number.isFinite(value))) {
                     throw new Error('Некорректная строка финансового отчёта')
                 }
-                totals[id] = { totalRevenue: row.estimatedIncome, advertising: row.advertising, inApp: row.iap }
+                totals[id] = row.estimatedIncome === null
+                    ? { totalRevenue: null, advertising: null, inApp: null }
+                    : { totalRevenue: row.estimatedIncome, advertising: row.advertising, inApp: row.iap }
             }
             if (page * pageSize >= pagination.totalItems || Object.keys(totals).length === ids.size) return totals
         }
@@ -374,8 +409,7 @@ export class GamesConsole {
     async fetchDateRange(game) {
         const data = await this.request('game-metrics', { game, tab: 'game', mode: 'layout' })
         const { min, max } = data.dateRange || {}
-        const valid = value => /^\d{4}-\d{2}-\d{2}$/.test(value) && Number.isFinite(Date.parse(value))
-        if (String(data.gameId) !== String(game) || data.activeTab !== 'game' || !valid(min) || !valid(max) || min > max) {
+        if (String(data.gameId) !== String(game) || data.activeTab !== 'game' || !validDay(min) || !validDay(max) || min > max) {
             throw new Error('Не удалось определить доступный период метрик')
         }
         return [min, max]
@@ -389,7 +423,9 @@ export class GamesConsole {
         const day = 86400000
         const failures = []
         const first = Date.parse(start)
-        for (let to = Date.parse(end); to >= first; to -= 90 * day) {
+        const last = Date.parse(end)
+        for (let to = last; to >= first; to -= 90 * day) {
+            if (to !== last && this.requestDelay) await new Promise(resolve => setTimeout(resolve, this.requestDelay))
             const range = [Math.max(first, to - 89 * day), to].map(value => new Date(value).toISOString().slice(0, 10))
             try {
                 const chart = await this.fetchChartRange(game, slug, ...range)
@@ -398,8 +434,8 @@ export class GamesConsole {
                     series.get(item.id).data.unshift(...item.data)
                 }
             } catch (error) {
-                if (!error.disabled) throw error
-                failures.push(error.message)
+                if (!(error instanceof TemporaryFailure)) throw error
+                failures.push(`${range.join(' — ')}: ${error.message}`)
             }
         }
         return { options: { series: [...series.values()] }, failures }
@@ -414,10 +450,10 @@ export class GamesConsole {
         }
         if (data.charts[0].availability?.enabled === false) {
             if (retries > 0) {
-                await new Promise(resolve => setTimeout(resolve, API.REQUEST_DELAY))
+                await new Promise(resolve => setTimeout(resolve, this.requestDelay))
                 return this.fetchChartRange(game, slug, dateFrom, dateTo, retries - 1)
             }
-            throw Object.assign(new Error(`Нет данных за ${dateFrom} — ${dateTo}: ${data.charts[0].availability.reason || 'метрика недоступна'}`), { disabled: true })
+            throw new TemporaryFailure(data.charts[0].availability.reason || 'Метрика недоступна')
         }
         return normalizeAnalyticsData(data.charts[0], slug)
     }

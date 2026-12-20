@@ -1,5 +1,5 @@
 import { StatsView } from './views/stats-view.js'
-import { ApiService, GamesConsole } from './services/api.service.js'
+import { AccountError, ApiService, GamesConsole } from './services/api.service.js'
 import { DomService } from './services/dom.service.js'
 import { VersionService } from './services/version.service.js'
 import { StatsCache } from './services/stats-cache.service.js'
@@ -114,8 +114,13 @@ export class App {
 
 
     handleUrlChange(newUrl) {
-        if (isApplicationsPage(newUrl)) {
-            const context = ApiService.getRelationContext()
+        const onList = isApplicationsPage(newUrl)
+        const context = onList ? ApiService.getRelationContext() : null
+        if (!onList || this.widgetContext !== context) {
+            this.consoleController?.abort()
+            if (this.widgetContext?.startsWith('games:')) this.pendingLoad = false
+        }
+        if (onList) {
             if (this.view.isInDOM() && this.widgetContext !== context) this.domService.removeBlock()
             if (!this.view.isInDOM()) this.domService.tryInsert()
             else if (this.pendingLoad && context) this.loadData()
@@ -138,6 +143,8 @@ export class App {
         this.availableDates = []
         this.selectedDate = null
         this.dateSelectionMode = 'period'
+        this.consoleController?.abort()
+        this.consoleController = new AbortController()
         this.widgetContext = ApiService.getRelationContext()
         if (!this.versionChecked) {
             this.versionChecked = true
@@ -156,10 +163,19 @@ export class App {
     async restoreCache(widget, context) {
         const current = () => this.view.element === widget && this.view.isInDOM() && ApiService.getRelationContext() === context
         let key = context
+        let client
         if (context.startsWith('games:')) {
             try {
-                key = (await GamesConsole.connect()).cacheKey
-            } catch {
+                client = await GamesConsole.connect(this.consoleController?.signal)
+                key = client.cacheKey
+            } catch (error) {
+                if (!current()) return
+                if (this.pendingLoad) {
+                    this.cacheLookup = null
+                    this.pendingLoad = false
+                    this.view.setNotice(`Не удалось проверить аккаунт: ${error.message}`)
+                    return
+                }
                 key = null
             }
         }
@@ -167,7 +183,7 @@ export class App {
         if (!current()) return
         this.cacheLookup = null
         if (!cached) {
-            if (this.pendingLoad) this.loadData()
+            if (this.pendingLoad) return this.loadData(false, client)
             return
         }
 
@@ -364,6 +380,7 @@ export class App {
 
     updateNotice(range, period = 'day') {
         const messages = []
+        if (this.rawData.truncated) messages.push('Показаны первые 100 опубликованных игр. Остальные игры не входят в итог.')
         const errors = this.rawData.errors || []
         if (errors.length) messages.push(`Данные неполные. Не загружено метрик: ${errors.length}. Итог учитывает только загруженные доходы.`, ...errors)
         const unknownPublicationDates = this.rawData.gamesInfo.filter(game => !Number.isFinite(game.publishedAt)).length
@@ -371,10 +388,15 @@ export class App {
         if (this.rawData.periodErrors?.[period]) messages.push(`Не удалось получить итог периода: ${this.rawData.periodErrors[period]}. Показана сумма дневных значений графика; возможна разница округления.`)
         const rows = prepareGamesTableData(this.rawData.allGamesData, this.rawData.gamesInfo, range.start, range.end,
             period, this.rawData.allPlayersData, period === 'day' ? null : this.rawData.periodRevenues?.[period])
+        const missingReport = this.activeTab !== 'chart' && this.rawData.periodRevenues?.[period]
+            && rows.some(row => row.totalRevenue === null && !row.beforePublication)
+        if (missingReport) {
+            messages.push('В финансовом отчёте нет суммы для части игр. Итог месяца включает только указанные в отчёте суммы. График строится по дневным значениям.')
+        }
         const partialRevenue = this.activeTab === 'chart'
             ? prepareChartData(this.rawData.allGamesData, range.start, range.end, this.rawData.gamesInfo).points.some(point => point.partial)
             : rows.some(row => row.partial)
-        if (partialRevenue) messages.push('У части игр нет значения дохода за отдельные дни или по одному из источников. Это не обязательно сбой: показана сумма доступных значений.')
+        if (partialRevenue && !missingReport) messages.push('У части игр нет значения дохода за отдельные дни или по одному из источников. Это не обязательно сбой: показана сумма доступных значений.')
         const partialPlayers = this.activeTab !== 'chart' && rows.some(row => row.players === null && !row.beforePublication)
         if (partialPlayers) messages.push('Данные игроков доступны не за все выбранные дни или игры. Неизвестные значения показаны прочерком.')
         const lastTimestamp = this.rawData.lastTimestamp
@@ -382,6 +404,7 @@ export class App {
         else if (reportDay(range.end) > reportDay(lastTimestamp)) messages.push('Выбранный период включает дни, за которые графики пока не содержат данных.')
         let summary = 'Даты публикации'
         if (errors.length || this.rawData.periodErrors?.[period]) summary = 'Ошибка загрузки'
+        else if (this.rawData.truncated) summary = 'Первые 100 игр'
         else if (!lastTimestamp || reportDay(range.start) > reportDay(lastTimestamp)) summary = 'Графики пока недоступны'
         else if (reportDay(range.end) > reportDay(lastTimestamp)) summary = 'Есть дни без данных'
         else if (partialRevenue || partialPlayers) summary = 'Есть пропуски'
@@ -489,11 +512,12 @@ export class App {
         }
     }
 
-    async loadData(profileSettled = false) {
+    async loadData(profileSettled = false, client) {
         const widget = this.view.element
         if (this.loadingWidget === widget) return
         const context = ApiService.getRelationContext()
         if (this.cacheLookup === widget) {
+            if (context?.startsWith('games:')) this.view.setNotice('Проверяем аккаунт и сохранённые данные…')
             this.pendingLoad = true
             return
         }
@@ -517,7 +541,8 @@ export class App {
             this.view.setNotice('')
             this.view.showInitialLoading()
 
-            const consoleApi = context?.startsWith('games:') ? await GamesConsole.connect() : null
+            const consoleApi = context?.startsWith('games:') ? client ?? await GamesConsole.connect(this.consoleController?.signal) : null
+            if (consoleApi) consoleApi.requestDelay = this.settings.requestDelay
             if (!current()) return
             const cacheKey = consoleApi ? consoleApi.cacheKey : context
             if (!consoleApi && !this.csrfToken) {
@@ -556,16 +581,35 @@ export class App {
                 .catch(error => Logger.warn('Publication dates unavailable:', error.message))
             const allPlayersData = []
             const errors = []
-            const dateRange = consoleApi ? await consoleApi.fetchDateRange(gamesInfo[0].id) : ApiService.getAnalyticsDateRange(today)
-            if (consoleApi?.truncated) errors.push('Показаны первые 100 опубликованных игр.')
+            let dateRange = consoleApi ? null : ApiService.getAnalyticsDateRange(today)
 
             for (let i = 0; i < gamesInfo.length; i++) {
                 if (!current()) return
+                if (i && this.settings.requestDelay) await new Promise(resolve => setTimeout(resolve, this.settings.requestDelay))
+                if (!current()) return
                 const gameId = gamesInfo[i].id
+                let range = dateRange
+                if (consoleApi) {
+                    try {
+                        range = await consoleApi.fetchDateRange(gameId)
+                        if (!current()) return
+                        if (!dateRange) dateRange = [...range]
+                        if (range[0] < dateRange[0]) dateRange[0] = range[0]
+                        if (range[1] > dateRange[1]) dateRange[1] = range[1]
+                    } catch (error) {
+                        if (!current()) return
+                        if (error instanceof AccountError) throw error
+                        errors.push(`${gamesInfo[i].name}: период графиков — ${error.message}`)
+                        allGamesData.push(null)
+                        allPlayersData.push(null)
+                        this.view.showLoadingProgress(i + 1, gamesInfo.length)
+                        continue
+                    }
+                }
 
                 const results = await Promise.allSettled([CHART.SLUG, CHART.PLAYERS_SLUG].map(slug => consoleApi
-                    ? consoleApi.fetchChart(gameId, slug, dateRange)
-                    : ApiService.fetchAnalyticsData(this.csrfToken, gameId, slug, dateRange)))
+                    ? consoleApi.fetchChart(gameId, slug, range)
+                    : ApiService.fetchAnalyticsData(this.csrfToken, gameId, slug, range)))
                 if (!current()) return
                 for (const [index, result] of results.entries()) {
                     const target = index === 0 ? allGamesData : allPlayersData
@@ -574,16 +618,13 @@ export class App {
                         errors.push(`${gamesInfo[i].name}: доход — ${result.value.failures.join(', ')}`)
                     }
                     if (result.status === 'rejected') {
+                        if (result.reason instanceof AccountError) throw result.reason
                         errors.push(`${gamesInfo[i].name}: ${index === 0 ? 'доход' : 'игроки'} — ${result.reason.message}`)
                         Logger.error(`Failed to load ${index === 0 ? 'revenue' : 'players'} for game ${gameId}:`, result.reason)
                     }
                 }
 
                 this.view.showLoadingProgress(i + 1, gamesInfo.length)
-
-                if (i < gamesInfo.length - 1) {
-                    await new Promise((resolve) => setTimeout(resolve, this.settings.requestDelay))
-                }
             }
 
             await publicationDates
@@ -614,6 +655,7 @@ export class App {
                 dateRange,
                 loadedAt: today.getTime(),
                 errors,
+                truncated: Boolean(consoleApi?.truncated),
                 periodRevenues: {},
                 periodErrors: {},
             }
@@ -626,13 +668,21 @@ export class App {
                 return ApiService.fetchRevenueTotals([range.start, range.end].map(value => new Date(value).toISOString().slice(0, 10)))
             }))
             if (!current()) return
+            let missingIncome = false
             totals.forEach((result, index) => {
+                if (result.reason instanceof AccountError) throw result.reason
+                if (consoleApi && result.status === 'fulfilled') {
+                    const { start, end } = this.getPeriodRange(snapshot, periods[index])
+                    const inPeriod = point => point.y !== null && reportDay(point.x) >= reportDay(start) && reportDay(point.x) <= reportDay(end)
+                    missingIncome ||= gamesInfo.some((game, i) => result.value[game.id]?.totalRevenue == null
+                        && allGamesData[i]?.options.series.some(series => series.data.some(inPeriod)))
+                }
                 if (result.status === 'fulfilled') snapshot.periodRevenues[periods[index]] = result.value
                 else snapshot.periodErrors[periods[index]] = result.reason.message
             })
 
             const updatedAt = Date.now()
-            if (!errors.length && !Object.keys(snapshot.periodErrors).length) {
+            if (!errors.length && !missingIncome && !Object.keys(snapshot.periodErrors).length) {
                 await this.cache?.write(cacheKey, snapshot, updatedAt)
                 if (!current()) return
             }
@@ -641,6 +691,10 @@ export class App {
         } catch (error) {
             if (!current()) return
             Logger.error('Data load failed:', error)
+            if (error instanceof AccountError) {
+                this.rawData = null
+                this.updatedAt = null
+            }
             if (this.rawData) this.displaySnapshot(this.rawData, this.updatedAt)
             else this.view.showButton()
             this.view.setNotice(`Не удалось загрузить статистику: ${error.message}`)

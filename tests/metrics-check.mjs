@@ -205,3 +205,133 @@ try {
 } finally {
     globalThis.fetch = originalFetch
 }
+
+// Exercise the whole portfolio with independent failures in history, layout and finance.
+try {
+    mock.timers.enable({ apis: ['Date'], now: Date.UTC(2026, 3, 1, 12) })
+    globalThis.window = { location: { pathname: '/console/games', search: '?organization=123' } }
+    globalThis.document = { querySelector: () => null }
+    globalThis.chrome = { runtime: { sendMessage: (_, done) => done({ dates: {} }) } }
+    const client = new GamesConsole()
+    let fault = '', count = 2, attempts = 0
+    globalThis.fetch = async url => {
+        const { pathname, searchParams: p } = new URL(url)
+        const ok = data => ({ ok: true, json: async () => ({ contextKey: 'ctx', ...data }) })
+        const failed = { ok: false, status: 503 }
+        const game = p.get('game')
+        const page = Number(p.get('page'))
+        const pageNumber = Number(p.get('pageNumber'))
+        const rows = Array.from({ length: count }, (_, index) => ({
+            id: String(index + 1), title: 'Game', estimatedIncome: index + 1, advertising: index + 1, iap: null,
+        }))
+        if (pathname.endsWith('/session')) return ok({ state: 'authenticated', epoch: 'fixture', identityKey: 'tester' })
+        if (pathname.endsWith('/bootstrap')) return ok({ catalogScope: { kind: 'organization', organization: { id: '123' } } })
+        if (pathname.endsWith('/games')) return ok({
+            totalItems: count, pageSize: 50, pageNumber, rows: rows.slice(pageNumber * 50, pageNumber * 50 + 50),
+        })
+        if (pathname.endsWith('/income')) {
+            if (fault === 'missing') rows.shift()
+            if (fault === 'duplicate') rows[1] = rows[0]
+            if (fault === 'null') rows[0].estimatedIncome = null
+            return ok({ income: {
+                period: p.get('period'), currency: 'RUB', game: null,
+                pagination: { page, pageSize: 50, totalItems: rows.length }, rows: rows.slice((page - 1) * 50, page * 50),
+            } })
+        }
+        if (pathname.endsWith('/game-metrics')) {
+            if (fault === 'invalid') return ok({ gameId: game, activeTab: 'game', dateRange: { min: '2026-02-31', max: '2026-04-01' } })
+            if (fault === 'unauthorized') return { ok: false, status: 401 }
+            if (fault === 'denied' && game === '1') return { ok: false, status: 403, json: async () => ({ scope: 'module', code: 'ACCESS_DENIED' }) }
+            if (fault === 'all' || (fault === 'first' && game === '1')) return failed
+            return ok({ gameId: game, activeTab: 'game', dateRange: { min: '2026-01-01', max: '2026-04-01' } })
+        }
+        assert.ok(pathname.endsWith('/charts'))
+        const start = p.get('dateFrom'), end = p.get('dateTo'), id = p.get('chartIds')
+        const old = game === '1' && end === '2026-01-01'
+        if (old) {
+            attempts++
+            if (fault === 'history') return failed
+            if (fault === 'timeout') throw new DOMException('', 'AbortError')
+            if (fault === 'offline') throw new TypeError('Failed to fetch')
+        }
+        const disabled = old && fault === 'disabled'
+        return ok({
+            gameId: game, activeTab: p.get('tab'), dateRange: { start, end },
+            contextKey: fault === 'changed' ? 'other' : 'ctx',
+            charts: [{ id, availability: { enabled: !disabled }, series: disabled ? [] : [{
+                role: 'metric', label: id === 'players' ? 'Все игроки' : 'Реклама', points: [{ x: end, y: Number(game) }],
+            }] }],
+        })
+    }
+    async function load(scenario) {
+        fault = scenario
+        attempts = 0
+        const app = new App()
+        app.settings.requestDelay = 0
+        app.cache = { write() { app.saved = true } }
+        app.view = {
+            element: { querySelector: () => ({}) }, showInitialLoading() {}, showLoadingProgress() {}, showButton() {},
+            showResults(result) { this.result = result }, setNotice(text, options) { this.notice = text; this.summary = options?.summary },
+        }
+        app._setupEventHandlers = () => {}
+        await app.loadData()
+        return app
+    }
+    for (const scenario of ['history', 'timeout', 'offline', 'disabled']) {
+        const app = await load(scenario)
+        assert.equal(app.rawData.lastDay.amount, 3, scenario)
+        assert.match(app.view.notice, /2026-01-01/)
+        if (scenario === 'timeout') assert.match(app.view.notice, /Request timeout exceeded/)
+        if (scenario === 'disabled') assert.equal(attempts, 4)
+        assert.ok(!app.saved)
+        app.updateDataForSpecificDate(Date.UTC(2026, 0, 1))
+        assert.equal(app.view.result.amount, 2)
+        assert.equal(app.view.result.partial, true)
+    }
+    const first = await load('first')
+    assert.equal(first.rawData.lastDay.amount, 2)
+    assert.equal(first.view.result.amount, 3)
+    const all = await load('all')
+    assert.equal(all.view.result.amount, 3)
+    assert.equal(all.rawData.lastTimestamp, null)
+    assert.ok(!all.saved)
+    const missing = await load('missing')
+    assert.equal(missing.view.result.amount, 2)
+    assert.match(missing.view.notice, /финансовом отчёте/i)
+    assert.ok(!missing.saved)
+    fault = 'invalid'
+    await assert.rejects(client.fetchDateRange(1), /период/)
+    assert.equal((await load('denied')).rawData.lastDay.amount, 2)
+    const unauthorized = await load('unauthorized')
+    assert.equal(unauthorized.rawData, null)
+    assert.match(unauthorized.view.notice, /401/)
+    const changed = await load('changed')
+    assert.equal(changed.rawData, null)
+    assert.match(changed.view.notice, /Аккаунт изменился/)
+    const selected = [{ id: 1 }, { id: 2 }]
+    fault = 'duplicate'
+    await assert.rejects(client.fetchMonth('2026-04', selected), /строка/)
+    fault = 'null'
+    const report = await client.fetchMonth('2026-04', selected)
+    assert.equal(report[1].totalRevenue, null)
+    assert.equal(report[2].totalRevenue, 2)
+    fault = ''
+    count = 0
+    assert.deepEqual(await client.fetchMonth('2026-04', []), {})
+    for (count of [50, 100, 101]) {
+        const app = await load('')
+        assert.equal(app.rawData.gamesInfo.length, Math.min(count, 100))
+        assert.equal(app.view.result.amount, count === 50 ? 1275 : 5050)
+        assert.equal(app.saved, true)
+        if (count === 101) assert.match(app.view.notice, /первые 100/i)
+        else assert.doesNotMatch(app.view.notice, /первые 100/i)
+        assert.notEqual(app.view.summary, 'Ошибка загрузки')
+    }
+} finally {
+    mock.timers.reset()
+    globalThis.fetch = originalFetch
+    for (const [key, value] of Object.entries(originalGlobals)) {
+        if (value === undefined) delete globalThis[key]
+        else globalThis[key] = value
+    }
+}

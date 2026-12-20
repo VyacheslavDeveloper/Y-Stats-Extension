@@ -763,7 +763,7 @@ export class StatsView {
                         ...(missing.length > 3 ? [`И ещё ${missing.length - 3}`] : []),
                         'Причина отсутствия значения не указана.',
                     )
-                    if (point.incompleteSources) lines.push(`Игры с неполными данными по источникам: ${point.incompleteSources}`)
+                    if (point.incompleteSources) lines.push(`Игры с неполными данными о доходе: ${point.incompleteSources}`)
                     const unpublished = point.unpublishedGames || []
                     if (unpublished.length) lines.push(
                         'До публикации (не пропуски):',
