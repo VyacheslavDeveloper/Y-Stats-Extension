@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict'
 import { mock } from 'node:test'
 import { StatsCache } from '../src/services/stats-cache.service.js'
+import { GamesConsole } from '../src/services/api.service.js'
 import { App } from '../src/app.js'
 import { Logger } from '../src/services/logger.service.js'
 
@@ -84,6 +85,43 @@ try {
         assert.equal(app.rawData, null, 'A delayed click must never reveal an expired snapshot')
         assert.equal(networkCalls, 0)
         mock.timers.setTime(now)
+
+        // Session identities and organizations must both isolate cached income after F5.
+        window.location = { pathname: '/console/games', search: '?organization=111' }
+        let identityKey = 'first', organization = 111, impersonation = null
+        globalThis.fetch = async url => {
+            const path = new URL(url).pathname
+            assert.ok(['/console/api/session', '/console/api/bootstrap'].includes(path))
+            return { ok: true, json: async () => path.endsWith('/session')
+                ? { state: 'authenticated', epoch: 'fixture', identityKey }
+                : { contextKey: 'same', impersonation, catalogScope: { kind: 'organization', organization: { id: organization } } } }
+        }
+        const key = (await GamesConsole.connect()).cacheKey
+        assert.match(key, /^games-v2:/)
+        await cache.write(key, { ...snapshot, errors: [], truncated: true }, now)
+        organization = '111'
+        app.view.show = null
+        await app.restoreCache(app.view.element, GamesConsole.route())
+        assert.equal(typeof app.view.show, 'function')
+        app.view.show()
+        assert.equal(app.rawData.truncated, true)
+        assert.match(app.view.notice, /первые 100/i)
+        identityKey = 'second'
+        assert.equal(await cache.read((await GamesConsole.connect()).cacheKey), null)
+        identityKey = null
+        assert.equal((await GamesConsole.connect()).cacheKey, null)
+        identityKey = 'first'
+        organization = '222'
+        await assert.rejects(GamesConsole.connect(), /организац/)
+        window.location.search = '?organization=222'
+        assert.equal(await cache.read((await GamesConsole.connect()).cacheKey), null)
+        impersonation = { active: true }
+        await assert.rejects(GamesConsole.connect(), /организац/)
+        impersonation = null
+        for (const search of ['?iam=1', '?organization=222&organization=222', '?organization=-1']) {
+            window.location.search = search
+            await assert.rejects(GamesConsole.connect(), /аккаунт/)
+        }
     } finally {
         for (const [key, value] of Object.entries(browserGlobals)) {
             if (value === undefined) delete globalThis[key]

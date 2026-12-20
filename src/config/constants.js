@@ -1,7 +1,7 @@
 export const SELECTORS = {
-    MAIN_CONTAINER: 'main.main',
-    APPS_HEADER: '.apps-header',
-    PAGE_CONTAINER: '.page.page_full-height.page_width_full',
+    MAIN_CONTAINER: 'main.main, main#main-content',
+    APPS_HEADER: '.apps-header, .games-page',
+    PAGE_CONTAINER: '.page.page_full-height.page_width_full, main#main-content > .games-page',
     STATS_BLOCK_ID: 'yandex-stats-extension',
 }
 
@@ -54,10 +54,11 @@ export const CHART = {
 
 export const REVENUE_SERIES_IDS = {
     ADVERTISING: ['Реклама'],
-    IN_APP: ['Инап-покупки', 'In-app purchases'],
+    IN_APP: ['Покупки', 'Инап-покупки', 'In-app purchases'],
 }
 
 export const PATHS = {
+    GAMES: '/console/games',
     APPLICATIONS: '/console/applications',
     APPLICATIONS_WITH_SLASH: '/console/applications/',
 }

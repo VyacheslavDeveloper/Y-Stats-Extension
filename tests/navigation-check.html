@@ -173,6 +173,78 @@ try {
     failNextRequest = true
     await checkButton('failed request restores a working button', 'HTTP error: 503')
     await checkButton('retry after failed request')
+    replacement.id = 'main-content'
+    replacement.className = 'page'
+    replacement.innerHTML = '<div class="games-page"><h1>Игры</h1></div>'
+    const response = data => ({ ok: true, json: async () => data })
+    let wrongContext = false
+    let releaseSession
+    let sessions = 0
+    let holdChart = false, pendingSignal, chartCount = 0
+    app.settings.requestDelay = 0
+    window.fetch = async (url, options) => {
+        const { pathname, searchParams: params } = new URL(url)
+        const organization = params.get('organization') || '111'
+        const contextKey = 'org-' + organization
+        if (pathname === '/console/api/session') {
+            if (++sessions === 1) await new Promise(resolve => { releaseSession = resolve })
+            return response({ state: 'authenticated', epoch: 'fixture', identityKey: 'tester' })
+        }
+        assert(options.headers['X-Console-Session'] === 'fixture', 'Missing session header')
+        if (pathname === '/console/api/bootstrap') return response({ contextKey, catalogScope: { kind: 'organization', organization: { id: organization } } })
+        assert(params.get('context') === contextKey, 'Missing account context')
+        if (pathname === '/console/api/games') {
+            listRequests++
+            assert(params.get('filter') === 'published', 'Unexpected filter')
+            const rows = organization === '222' ? [{ id: '101', title: 'Game A' }] : []
+            return response({ contextKey: wrongContext ? 'stale' : contextKey, pageSize: 50, pageNumber: 0, totalItems: rows.length, rows })
+        }
+        if (pathname === '/console/api/finance/income') return response({ contextKey, income: {
+            currency: 'RUB', game: null, period: params.get('period'), pagination: { page: 1, pageSize: 50, totalItems: 1 },
+            rows: [{ id: '101', estimatedIncome: 12.49, advertising: 12.49, iap: null }],
+        } })
+        if (pathname === '/console/api/game-metrics') return response({
+            contextKey, gameId: '101', activeTab: 'game', dateRange: { min: '2025-11-20', max: '2026-12-20' },
+        })
+        if (params.get('chartIds') === 'players') assert(params.get('dateFrom') === '2025-11-20' && params.get('dateTo') === '2026-12-20', 'Ignored console date limits')
+        assert(pathname === '/console/api/game-metrics/charts' && organization === '222', 'Wrong organization for metrics')
+        const id = params.get('chartIds')
+        if (holdChart && id === 'purchase_amount') {
+            chartCount++
+            pendingSignal = options.signal
+            return new Promise((_, reject) => pendingSignal.addEventListener('abort', () => reject(pendingSignal.reason), { once: true }))
+        }
+        const end = params.get('dateTo')
+        const metric = (label, y) => ({ role: 'metric', label, points: [{ x: end, y }] })
+        const series = id === 'players' ? [metric('Все игроки', 5)] : [metric('Реклама', 12.5), metric('Покупки', null)]
+        return response({ contextKey, gameId: '101', activeTab: params.get('tab'), dateRange: { start: params.get('dateFrom'), end }, charts: [{ id, series }] })
+    }
+    history.pushState(null, '', '/console/games')
+    await waitFor(() => replacement.querySelector('[data-stats="load-button"]'), 'Missing widget on the games page')
+    await waitFor(() => releaseSession, 'No session lookup')
+    const earlyClick = checkButton('personal organization')
+    assert(replacement.textContent.includes('Проверяем аккаунт'), 'Early click was silent')
+    releaseSession()
+    await earlyClick
+    assert(sessions === 1, 'An early click started a second session lookup')
+    history.pushState(null, '', '/console/games?organization=222')
+    await waitFor(() => app.widgetContext.includes('222'), 'Managed account was ignored')
+    document.querySelector('[data-stats="load-button"]').click()
+    await waitFor(() => app.rawData, 'No data for managed organization')
+    assert(app.rawData.lastDay.amount === 12.5 && app.rawData.lastDay.players === 5, 'Wrong managed income or players')
+    assert(app.aggregateDataForPeriod(app.rawData, 'month_prev').amount === 12.49, 'Monthly income must use finance totals')
+    assert(app.rawData.gamesInfo[0].url.endsWith('/console/games/101?organization=222#metrics'), 'Lost account in game link')
+    holdChart = true
+    replacement.querySelector('[data-stats="refresh"]').click()
+    await waitFor(() => pendingSignal, 'Refresh did not start')
+    history.pushState(null, '', '/console/games?organization=333')
+    await waitFor(() => !app.rawData && app.widgetContext.includes('333'), 'Account switch retained income')
+    assert(pendingSignal.aborted && chartCount === 1, 'Previous organization continued loading history')
+    result.textContent += '\nPASS: switching organizations aborts pending chart requests'
+    wrongContext = true
+    await checkButton('reject mismatched organization', 'Аккаунт изменился')
+    history.pushState(null, '', '/console/games/101?organization=333#metrics')
+    await waitFor(() => !document.getElementById(SELECTORS.STATS_BLOCK_ID), 'Widget remained on metrics page')
     result.textContent = `PASS: all navigation checks\n${result.textContent}`
     document.title = 'PASS: widget navigation'
 } catch (error) {

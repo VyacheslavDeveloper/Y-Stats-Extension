@@ -11,7 +11,7 @@ function isBeforePublication(timestamp, publishedAt) {
 // ==================== Page helpers ====================
 
 export function isApplicationsPage(path = window.location.pathname) {
-    return path === PATHS.APPLICATIONS || path === PATHS.APPLICATIONS_WITH_SLASH
+    return path === PATHS.GAMES || path === PATHS.GAMES + '/' || path === PATHS.APPLICATIONS || path === PATHS.APPLICATIONS_WITH_SLASH
 }
 
 // ==================== Data iteration helpers ====================
@@ -126,54 +126,49 @@ export function aggregatePlayersData(analyticsDataArray, timestamp = null, games
 
 // ==================== Revenue extraction ====================
 
-export function extractRevenueFromSeries(series, revenueIds, timestamp = null) {
-    let total = 0
-    if (!Array.isArray(series) || !series.length) {
-        return null
+function revenueSum(advertising, inApp) {
+    return advertising === null && inApp === null ? null : (advertising ?? 0) + (inApp ?? 0)
+}
+
+function extractDayRevenue(series, timestamp, publishedAt) {
+    let advertising = null
+    let inApp = null
+    let partial = false
+    for (const item of series || []) {
+        const point = timestamp === null ? item.data.at(-1) : item.data.find(p => reportDay(p.x) === reportDay(timestamp))
+        if (point?.partial) partial = true
+        if (!Number.isFinite(point?.y)) continue
+        if (REVENUE_SERIES_IDS.ADVERTISING.includes(item.id)) advertising = (advertising ?? 0) + point.y
+        if (REVENUE_SERIES_IDS.IN_APP.includes(item.id)) inApp = (inApp ?? 0) + point.y
     }
-
-    for (const serie of series) {
-        const serieId = serie.id || ''
-        if (!revenueIds.includes(serieId)) continue
-        if (!serie.data?.length) return null
-
-        const dataPoint = timestamp !== null
-            ? serie.data.find((point) => reportDay(point.x) === reportDay(timestamp))
-            : serie.data[serie.data.length - 1]
-
-        if (!Number.isFinite(dataPoint?.y)) return null
-        total += dataPoint.y
-    }
-
-    return total
+    const incomplete = partial || advertising === null || inApp === null
+    return { advertising, inApp, partial: incomplete && !isBeforePublication(timestamp, publishedAt) }
 }
 
 export function aggregateRevenueData(analyticsDataArray, timestamp = null, gamesInfo = []) {
-    let advertising = 0
-    let inApp = 0
-    let loaded = false
+    let advertising = null
+    let inApp = null
     const missingGameIndexes = []
+    let incompleteSources = 0
     const unpublishedGameIndexes = []
 
     for (const [index, analyticsData] of analyticsDataArray.entries()) {
         const series = analyticsData?.options?.series
-        const ads = extractRevenueFromSeries(series, REVENUE_SERIES_IDS.ADVERTISING, timestamp)
-        const purchases = extractRevenueFromSeries(series, REVENUE_SERIES_IDS.IN_APP, timestamp)
-        if (ads === null || purchases === null) {
-            if (isBeforePublication(timestamp, gamesInfo[index]?.publishedAt)) unpublishedGameIndexes.push(index)
-            else missingGameIndexes.push(index)
-            continue
-        }
-        loaded = true
-        advertising += ads
-        inApp += purchases
+        const amounts = extractDayRevenue(series, timestamp, gamesInfo[index]?.publishedAt)
+        if (amounts.advertising === null && amounts.inApp === null) {
+            if (amounts.partial) missingGameIndexes.push(index)
+            else unpublishedGameIndexes.push(index)
+        } else if (amounts.partial) incompleteSources++
+        if (amounts.advertising !== null) advertising = (advertising ?? 0) + amounts.advertising
+        if (amounts.inApp !== null) inApp = (inApp ?? 0) + amounts.inApp
     }
 
     return {
-        advertising: loaded ? advertising : null,
-        inApp: loaded ? inApp : null,
-        total: loaded ? advertising + inApp : null,
-        partial: missingGameIndexes.length > 0,
+        advertising,
+        inApp,
+        total: revenueSum(advertising, inApp),
+        partial: missingGameIndexes.length > 0 || incompleteSources > 0,
+        incompleteSources,
         missingGameIndexes,
         unpublishedGameIndexes,
         gamesCount: analyticsDataArray.length - unpublishedGameIndexes.length,
@@ -195,9 +190,9 @@ export function prepareGamesTableData(allGamesData, gamesInfo, periodStart, peri
         const series = gameData?.options?.series
         const noData = !series?.length || lastTimestamp === null || reportDay(periodStart) > reportDay(lastTimestamp)
         const revenue = revenueTotals ? revenueTotals[gameInfo.id] || emptyRevenue() : noData ? emptyRevenue() : period === 'day'
-            ? extractDayRevenue(series, periodEnd)
+            ? extractDayRevenue(series, periodEnd, gameInfo.publishedAt)
             : extractPeriodRevenue(series, periodStart, periodEnd, gameInfo.publishedAt)
-        const totalRevenue = revenueTotals ? revenue.totalRevenue : revenue.advertising === null || revenue.inApp === null ? null : revenue.advertising + revenue.inApp
+        const totalRevenue = revenueTotals ? revenue.totalRevenue : revenueSum(revenue.advertising, revenue.inApp)
 
         const playersSeries = allPlayersData?.[index]?.options?.series
         const players = period === 'day'
@@ -234,13 +229,6 @@ function emptyRevenue() {
     }
 }
 
-function extractDayRevenue(series, timestamp) {
-    return {
-        advertising: extractRevenueFromSeries(series, REVENUE_SERIES_IDS.ADVERTISING, timestamp),
-        inApp: extractRevenueFromSeries(series, REVENUE_SERIES_IDS.IN_APP, timestamp),
-    }
-}
-
 function matchedRevenuePerPlayer(series, playersSeries, start, end) {
     const counts = playersSeries?.find(item => item.id === CHART.PLAYERS_SERIES_ID)?.data
     if (!series?.length || !counts?.length) return null
@@ -249,30 +237,25 @@ function matchedRevenuePerPlayer(series, playersSeries, start, end) {
     for (const { x, y } of counts) {
         if (!Number.isFinite(y) || reportDay(x) < reportDay(start) || reportDay(x) > reportDay(end)) continue
         const { advertising, inApp } = extractDayRevenue(series, x)
-        if (advertising === null || inApp === null) continue
-        amount += advertising + inApp
+        if (advertising === null && inApp === null) continue
+        amount += (advertising ?? 0) + (inApp ?? 0)
         players += y
     }
     return calculateRevenuePerPlayer(amount, players)
 }
 
 function extractPeriodRevenue(series, periodStart, periodEnd, publishedAt) {
-    let advertising = 0
-    let inApp = 0
-    let loaded = false
+    let advertising = null
+    let inApp = null
     let partial = false
     for (let day = reportDay(periodStart); day <= reportDay(periodEnd); day++) {
         const timestamp = day * 86400000
-        const amounts = extractDayRevenue(series, timestamp)
-        if (amounts.advertising === null || amounts.inApp === null) {
-            if (!isBeforePublication(timestamp, publishedAt)) partial = true
-            continue
-        }
-        loaded = true
-        advertising += amounts.advertising
-        inApp += amounts.inApp
+        const amounts = extractDayRevenue(series, timestamp, publishedAt)
+        if (amounts.partial) partial = true
+        if (amounts.advertising !== null) advertising = (advertising ?? 0) + amounts.advertising
+        if (amounts.inApp !== null) inApp = (inApp ?? 0) + amounts.inApp
     }
-    return { advertising: loaded ? advertising : null, inApp: loaded ? inApp : null, partial }
+    return { advertising, inApp, partial }
 }
 
 function sumPointsInPeriod(data, periodStart, periodEnd, publishedAt) {
@@ -340,6 +323,7 @@ export function prepareChartData(allGamesData, periodStart, periodEnd, gamesInfo
             total: aggregated.total,
             partial: aggregated.partial,
             gamesCount: aggregated.gamesCount,
+            incompleteSources: aggregated.incompleteSources,
             missingGames: aggregated.missingGameIndexes.map(index => gamesInfo[index]?.name || 'Неизвестная игра'),
             unpublishedGames: aggregated.unpublishedGameIndexes.map(index => gamesInfo[index]?.name || 'Неизвестная игра'),
         })
