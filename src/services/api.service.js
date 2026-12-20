@@ -93,14 +93,24 @@ const ERROR_MESSAGES = {
     CSRF_FAILED: 'Failed to get CSRF token:',
 }
 
-function fetchWithTimeout(url, options = {}, timeout = FETCH_TIMEOUT) {
-    const controller = new AbortController()
-    const timeoutId = setTimeout(() => controller.abort(), timeout)
+function readJson(response) {
+    if (!response.ok) throw new Error(`${ERROR_MESSAGES.HTTP_ERROR} ${response.status}`)
+    return response.json()
+}
 
-    return fetch(url, {
-        ...options,
-        signal: options.signal ? AbortSignal.any([options.signal, controller.signal]) : controller.signal,
-    }).finally(() => clearTimeout(timeoutId))
+async function fetchWithTimeout(url, options, readResponse = readJson) {
+    const controller = new AbortController()
+    const timeoutId = setTimeout(() => controller.abort(), FETCH_TIMEOUT)
+
+    try {
+        const response = await fetch(url, {
+            ...options,
+            signal: options.signal ? AbortSignal.any([options.signal, controller.signal]) : controller.signal,
+        })
+        return await readResponse(response)
+    } finally {
+        clearTimeout(timeoutId)
+    }
 }
 
 export class ApiService {
@@ -132,12 +142,11 @@ export class ApiService {
         dateRange.forEach(date => params.append('date_range', date))
         const context = this.getRelationContext()
         if (context) params.set('relation_context', context)
-        const response = await fetchWithTimeout(`${API.BASE_URL}${API.ENDPOINTS.REVENUE_TOTALS}?${params}`, {
+        const data = await fetchWithTimeout(`${API.BASE_URL}${API.ENDPOINTS.REVENUE_TOTALS}?${params}`, {
             credentials: 'include',
             headers: { accept: API.HEADERS.ACCEPT },
         })
-        if (!response.ok) throw new Error(`${ERROR_MESSAGES.HTTP_ERROR} ${response.status}`)
-        return normalizeRevenueTotals(await response.json())
+        return normalizeRevenueTotals(data)
     }
 
     static async fetchGamesList() {
@@ -147,7 +156,7 @@ export class ApiService {
             if (context) params += `&relation_context=${encodeURIComponent(context)}`
 
             const url = `${API.BASE_URL}${API.ENDPOINTS.APPLICATIONS}?${params}`
-            const response = await fetchWithTimeout(url, {
+            const data = await fetchWithTimeout(url, {
                 headers: {
                     accept: API.HEADERS.ACCEPT,
                     'accept-language': API.HEADERS.ACCEPT_LANGUAGE,
@@ -159,11 +168,6 @@ export class ApiService {
                 credentials: 'include',
             })
 
-            if (!response.ok) {
-                throw new Error(`${ERROR_MESSAGES.HTTP_ERROR} ${response.status}`)
-            }
-
-            const data = await response.json()
 
             let games = []
             if (Array.isArray(data)) {
@@ -219,7 +223,7 @@ export class ApiService {
     static async fetchAnalyticsData(secretkey, gameId, slug = CHART.SLUG, dateRange = this.getAnalyticsDateRange()) {
         try {
             const url = `${API.BASE_URL}${API.ENDPOINTS.ANALYTICS}`
-            const response = await fetchWithTimeout(url, {
+            const data = await fetchWithTimeout(url, {
                 headers: {
                     accept: API.HEADERS.ACCEPT,
                     'accept-language': API.HEADERS.ACCEPT_LANGUAGE,
@@ -241,11 +245,6 @@ export class ApiService {
                 credentials: 'include',
             })
 
-            if (!response.ok) {
-                throw new Error(`${ERROR_MESSAGES.HTTP_ERROR} ${response.status}`)
-            }
-
-            const data = await response.json()
             return normalizeAnalyticsData(data, slug)
         } catch (error) {
             if (error.name === 'AbortError') {
@@ -261,7 +260,7 @@ export class ApiService {
         if (token) return token
         try {
             const url = `${API.BASE_URL}${API.ENDPOINTS.CONSOLE}`
-            const response = await fetchWithTimeout(url, {
+            const html = await fetchWithTimeout(url, {
                 headers: {
                     accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7',
                     'accept-language': API.HEADERS.ACCEPT_LANGUAGE,
@@ -269,13 +268,10 @@ export class ApiService {
                 method: 'GET',
                 mode: 'cors',
                 credentials: 'include',
+            }, response => {
+                if (!response.ok) throw new Error(`${ERROR_MESSAGES.HTTP_ERROR} ${response.status}`)
+                return response.text()
             })
-
-            if (!response.ok) {
-                throw new Error(`${ERROR_MESSAGES.HTTP_ERROR} ${response.status}`)
-            }
-
-            const html = await response.text()
             const match = html.match(CSRF_TOKEN_PATTERN)
 
             if (match && match[1]) {
@@ -297,8 +293,22 @@ export class ApiService {
 class TemporaryFailure extends Error {}
 export class AccountError extends Error {}
 
+async function readConsoleResponse(response) {
+    if (response.ok) return response.json()
+    const message = `HTTP error: ${response.status}`
+    if (response.status === 403) {
+        const denial = await response.json?.().catch(() => null)
+        if (denial?.scope === 'module' && denial.code === 'ACCESS_DENIED') throw new Error(message)
+    }
+    if ([401, 403, 409].includes(response.status)) throw new AccountError(message)
+    if (response.status >= 500 || [408, 429].includes(response.status)) throw new TemporaryFailure(message)
+    throw new Error(message)
+}
+
 export class GamesConsole {
     requestDelay = API.REQUEST_DELAY
+    controller = new AbortController()
+    signal = this.controller.signal
 
     static route() {
         const params = new URLSearchParams(window.location.search)
@@ -307,7 +317,7 @@ export class GamesConsole {
 
     static async connect(signal) {
         const client = new GamesConsole()
-        client.signal = signal
+        if (signal) client.signal = AbortSignal.any([signal, client.signal])
         const query = new URLSearchParams(window.location.search)
         const organization = query.get('organization')
         if (query.has('iam') || query.getAll('organization').length > 1 || (organization !== null && !/^[1-9]\d*$/.test(organization))) {
@@ -329,31 +339,24 @@ export class GamesConsole {
 
     async request(resource, params = {}) {
         const query = new URLSearchParams({ lang: CHART.LANG, ...this.scope, ...params })
-        this.signal?.throwIfAborted()
-        let response
+        this.signal.throwIfAborted()
+        let result
         try {
-            response = await fetchWithTimeout(`${API.BASE_URL}/console/api/${resource}?${query}`, {
+            result = await fetchWithTimeout(`${API.BASE_URL}/console/api/${resource}?${query}`, {
                 credentials: 'include', cache: 'no-store', redirect: 'error', signal: this.signal,
                 headers: this.epoch ? { 'X-Console-Session': this.epoch } : {},
-            })
+            }, readConsoleResponse)
         } catch (error) {
-            this.signal?.throwIfAborted()
+            if (error instanceof AccountError) this.controller.abort(error)
+            this.signal.throwIfAborted()
             if (error.name === 'AbortError') throw new TemporaryFailure(ERROR_MESSAGES.TIMEOUT)
             if (error instanceof TypeError) throw new TemporaryFailure('Ошибка сети')
             throw error
         }
-        if (!response.ok) {
-            const message = `HTTP error: ${response.status}`
-            if (response.status === 403) {
-                const denial = await response.json?.().catch(() => null)
-                if (denial?.scope === 'module' && denial.code === 'ACCESS_DENIED') throw new Error(message)
-            }
-            if ([401, 403, 409].includes(response.status)) throw new AccountError(message)
-            if (response.status >= 500 || [408, 429].includes(response.status)) throw new TemporaryFailure(message)
-            throw new Error(message)
+        if (this.scope && result?.contextKey !== this.scope.context) {
+            this.controller.abort(new AccountError('Аккаунт изменился. Обновите страницу.'))
         }
-        const result = await response.json()
-        if (this.scope && result.contextKey !== this.scope.context) throw new AccountError('Аккаунт изменился. Обновите страницу.')
+        this.signal.throwIfAborted()
         return result
     }
 
@@ -422,6 +425,7 @@ export class GamesConsole {
         const series = new Map()
         const day = 86400000
         const failures = []
+        let missingLatestFrom = null
         const first = Date.parse(start)
         const last = Date.parse(end)
         for (let to = last; to >= first; to -= 90 * day) {
@@ -435,10 +439,11 @@ export class GamesConsole {
                 }
             } catch (error) {
                 if (!(error instanceof TemporaryFailure)) throw error
+                if (to === last) missingLatestFrom = Date.parse(range[0])
                 failures.push(`${range.join(' — ')}: ${error.message}`)
             }
         }
-        return { options: { series: [...series.values()] }, failures }
+        return { options: { series: [...series.values()] }, failures, missingLatestFrom }
     }
 
     async fetchChartRange(game, slug, dateFrom, dateTo, retries = 3) {

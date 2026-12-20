@@ -213,8 +213,8 @@ try {
     globalThis.document = { querySelector: () => null }
     globalThis.chrome = { runtime: { sendMessage: (_, done) => done({ dates: {} }) } }
     const client = new GamesConsole()
-    let fault = '', count = 2, attempts = 0
-    globalThis.fetch = async url => {
+    let fault = '', count = 2, attempts = 0, stopped = false
+    globalThis.fetch = async (url, { signal }) => {
         const { pathname, searchParams: p } = new URL(url)
         const ok = data => ({ ok: true, json: async () => ({ contextKey: 'ctx', ...data }) })
         const failed = { ok: false, status: 503 }
@@ -247,10 +247,36 @@ try {
         }
         assert.ok(pathname.endsWith('/charts'))
         const start = p.get('dateFrom'), end = p.get('dateTo'), id = p.get('chartIds')
+        if (fault === 'latest' && id === CHART.SLUG && end === '2026-04-01') return failed
+        if (fault === 'noRecentData' && end === '2026-04-01') return failed
+        if (fault === 'parallel') {
+            if (id === CHART.PLAYERS_SLUG) return { ok: false, status: 401 }
+            return new Promise(resolve => {
+                const timer = setTimeout(() => resolve(failed), 200)
+                signal.addEventListener('abort', () => {
+                    stopped = true
+                    clearTimeout(timer)
+                    resolve(failed)
+                }, { once: true })
+            })
+        }
         const old = game === '1' && end === '2026-01-01'
         if (old) {
             attempts++
             if (fault === 'history') return failed
+            if (fault === 'stream') return new Response(new ReadableStream({
+                start(controller) {
+                    controller.enqueue(new TextEncoder().encode('{"charts":'))
+                    setImmediate(() => controller.error(new TypeError('terminated')))
+                },
+            }))
+            if (fault === 'bodyTimeout') return {
+                ok: true,
+                json: () => new Promise((_, reject) => {
+                    signal.addEventListener('abort', () => reject(signal.reason), { once: true })
+                    setImmediate(() => mock.timers.tick(30000))
+                }),
+            }
             if (fault === 'timeout') throw new DOMException('', 'AbortError')
             if (fault === 'offline') throw new TypeError('Failed to fetch')
         }
@@ -277,7 +303,7 @@ try {
         await app.loadData()
         return app
     }
-    for (const scenario of ['history', 'timeout', 'offline', 'disabled']) {
+    for (const scenario of ['history', 'timeout', 'offline', 'disabled', 'stream']) {
         const app = await load(scenario)
         assert.equal(app.rawData.lastDay.amount, 3, scenario)
         assert.match(app.view.notice, /2026-01-01/)
@@ -288,6 +314,34 @@ try {
         assert.equal(app.view.result.amount, 2)
         assert.equal(app.view.result.partial, true)
     }
+    mock.timers.reset()
+    mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.UTC(2026, 3, 1, 12) })
+    const timedOut = await load('bodyTimeout')
+    assert.equal(timedOut.rawData.lastDay.amount, 3)
+    assert.match(timedOut.view.notice, /Request timeout exceeded/)
+    assert.ok(!timedOut.saved)
+    mock.timers.reset()
+    mock.timers.enable({ apis: ['Date'], now: Date.UTC(2026, 3, 1, 12) })
+    const latest = await load('latest')
+    const april = Date.UTC(2026, 3, 1)
+    assert.equal(latest.availableDates[0].timestamp, april)
+    latest.updateDataForSpecificDate(april)
+    assert.equal(latest.view.result.amount, null)
+    assert.equal(latest.view.result.players, 3)
+    assert.match(latest.view.notice, /доход/i)
+    const noRecent = await load('noRecentData')
+    for (const app of [latest, noRecent]) {
+        for (const [period, start] of [['week', Date.UTC(2026, 2, 26)], ['month', Date.UTC(2026, 2, 3)]]) {
+            assert.deepEqual(app.getPeriodRange(app.rawData, period), { start, end: april })
+            assert.equal(app.aggregateDataForPeriod(app.rawData, period).amount, null)
+        }
+        assert.ok(!app.saved)
+    }
+    const parallel = await load('parallel')
+    assert.equal(stopped, true, 'Session failure must cancel the in-flight income request')
+    assert.equal(attempts, 0, 'No older requests after a session failure')
+    assert.equal(parallel.rawData, null)
+    assert.match(parallel.view.notice, /401/)
     const first = await load('first')
     assert.equal(first.rawData.lastDay.amount, 2)
     assert.equal(first.view.result.amount, 3)

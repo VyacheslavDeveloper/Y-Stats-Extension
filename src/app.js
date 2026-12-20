@@ -207,7 +207,7 @@ export class App {
     displaySnapshot(snapshot, updatedAt) {
         this.rawData = snapshot
         this.updatedAt = updatedAt
-        this.availableDates = extractUniqueTimestamps(snapshot.allGamesData).map(timestamp => ({
+        this.availableDates = extractUniqueTimestamps([...snapshot.allGamesData, ...snapshot.allPlayersData]).map(timestamp => ({
             timestamp, label: formatDate(new Date(timestamp)),
         }))
         const refresh = this.view.element.querySelector('[data-stats="refresh"]')
@@ -400,7 +400,9 @@ export class App {
         const partialPlayers = this.activeTab !== 'chart' && rows.some(row => row.players === null && !row.beforePublication)
         if (partialPlayers) messages.push('Данные игроков доступны не за все выбранные дни или игры. Неизвестные значения показаны прочерком.')
         const lastTimestamp = this.rawData.lastTimestamp
-        if (!lastTimestamp || reportDay(range.start) > reportDay(lastTimestamp)) messages.push('Данные графиков за выбранный период ещё не доступны. Отсутствующие значения показаны прочерком.')
+        if (this.rawData.rollingEnd && (period === 'week' || period === 'month')) {
+            messages.push('Свежий интервал не загрузился. Период сохранён, отсутствующие значения показаны прочерком.')
+        } else if (!lastTimestamp || reportDay(range.start) > reportDay(lastTimestamp)) messages.push('Данные графиков за выбранный период ещё не доступны. Отсутствующие значения показаны прочерком.')
         else if (reportDay(range.end) > reportDay(lastTimestamp)) messages.push('Выбранный период включает дни, за которые графики пока не содержат данных.')
         let summary = 'Даты публикации'
         if (errors.length || this.rawData.periodErrors?.[period]) summary = 'Ошибка загрузки'
@@ -457,8 +459,8 @@ export class App {
             month: 30,
         }
         const days = daysMap[period] || 7
-        const start = lastTimestamp - (days - 1) * dayMs
-        return { start, end: lastTimestamp }
+        const end = rawData.rollingEnd ?? lastTimestamp
+        return { start: end - (days - 1) * dayMs, end }
     }
 
     normalizePeriod(period) {
@@ -629,7 +631,13 @@ export class App {
 
             await publicationDates
             if (!current()) return
-            const lastTimestamp = findLatestTimestamp(allGamesData)
+            const lastTimestamp = findLatestTimestamp([...allGamesData, ...allPlayersData])
+            // A failed newest chunk must not move the rolling windows into the preceding chunk.
+            const missingLatest = allGamesData.some(data => data?.missingLatestFrom != null
+                && (lastTimestamp === null || lastTimestamp < data.missingLatestFrom))
+            const rollingEnd = missingLatest
+                ? Math.min(Date.parse(dateRange[1]), reportDay(today.getTime()) * 86400000)
+                : undefined
 
             const aggregated = aggregateRevenueData(allGamesData, lastTimestamp, gamesInfo)
             const totalPlayers = aggregatePlayersData(allPlayersData, lastTimestamp, gamesInfo)
@@ -651,7 +659,8 @@ export class App {
                 allPlayersData: allPlayersData,
                 gamesInfo: gamesInfo,
                 lastDay: lastDayData,
-                lastTimestamp: lastTimestamp,
+                lastTimestamp,
+                rollingEnd,
                 dateRange,
                 loadedAt: today.getTime(),
                 errors,
